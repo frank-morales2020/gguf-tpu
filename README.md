@@ -2,6 +2,13 @@
 
 Run GGUF (llama.cpp) models on Google TPUs with JAX. The same code also runs on GPU and CPU.
 
+**Paper:** F. Morales Aguilera, *gguf-tpu: Running GGUF Models on Google TPUs with JAX*, Zenodo, 2026.
+[https://zenodo.org/records/25105120](https://zenodo.org/records/25105120) ·
+DOI [10.5281/zenodo.25105120](https://doi.org/10.5281/zenodo.25105120) (see [Citation](#citation)).
+
+**Try it in Colab:** [`TPU_TEST.ipynb`](https://colab.research.google.com/github/frank-morales2020/AST/blob/main/TPU_TEST.ipynb)
+(the *github-test* section installs gguf-tpu from this repository and runs CellGemma end to end).
+
 ## How it works
 
 TPUs can't run llama.cpp's quantized kernels (Q4_K, Q6_K, MXFP4, ...). So `gguf-tpu`:
@@ -147,6 +154,18 @@ Results on a single TPU v5e chip, version 0.1 (before int4 and the new architect
 | mistral-7b-text-to-sql (Q8_0) | llama | int8 | cos 1.0000 | 83 tok/s |
 | certified-scorpion (BF16) | qwen2 | int8 | cos 0.9992 | 77 tok/s |
 
+### Qwen3.5-4B with 13 LoRA adapters (classification)
+
+[`gov-mask-qwen3p5-4b-text13-gguf`](https://huggingface.co/frankmorales2020/gov-mask-qwen3p5-4b-text13-gguf)
+is one Qwen3.5-4B base GGUF with a rank-16 LoRA adapter and a linear head per task. On one TPU v5e
+chip the Q4_K_M base loads once (bf16, 43 s) and `set_lora` swaps the adapter per task:
+
+| Check | Result |
+|---|---|
+| Same base + adapter vs llama-cpp-python (3 tasks × 3 texts) | identical token ids, 9/9 same class, feature cos 0.9988–0.9993 |
+| Mean accuracy, 13 tasks (500 test examples each) | 87.28% on the TPU vs 87.13% in the author's llama.cpp evaluation |
+| Speed | 23 ms per text (median); adapter swap 0.1–4.8 s incl. download |
+
 ### CellGemma on the TPU (`google/cellgemma-e4b`)
 
 CellGemma is Gemma 4 E4B with about 20,000 gene names added to its vocabulary (20,256 added tokens; 282,240 in all). Its
@@ -206,7 +225,7 @@ Checked on a TPU v5e chip (int8 weights) against llama.cpp 0.3.38 on the CPU, 21
 | Layers 1–41 vs llama.cpp's `l_out` tensors | cos ≥ 0.99905 |
 | Final normed hidden states | cos 0.9914 |
 | Last-token / mean features (final, layer 21, layer 31) | cos ≥ 0.9984 |
-| Speed | 17 ms per input |
+| Speed | 17–18 ms per input (all 43 hidden states) |
 
 ## Project layout
 
@@ -220,9 +239,11 @@ gguf_tpu/
   sharding.py   tensor/expert parallel layout across TPU chips
   tokenizer.py  tokenizer from the GGUF vocab, aligned with llama.cpp
   lora.py       llama.cpp LoRA adapters, applied at run time
-  api.py        GGUFModel: from_file / generate / stream / logits / embeddings / set_lora
+  api.py        GGUFModel: from_file / generate / stream / logits / embeddings /
+                hidden_states / set_lora
 tests/
-  test_vs_llamacpp.py, test_against_reference.py, real_model_test.py
+  test_vs_llamacpp.py, test_against_reference.py, test_lora_embed.py,
+  test_hidden_states.py, test_tokenizer_gemma4.py, real_model_test.py
 ```
 
 ## Next steps
@@ -230,3 +251,18 @@ tests/
 - **More recurrent hybrids:** `granitehybrid` (Mamba-2) and `qwen35moe`; a chunked parallel form of the Gated DeltaNet scan for faster prefill.
 - **True 4-bit memory savings:** a Pallas kernel that keeps GGUF's 4-bit blocks packed in HBM.
 - **Throughput:** batched / continuous-batching generation and a paged KV cache.
+
+## Citation
+
+If you use gguf-tpu, please cite the paper:
+
+```bibtex
+@misc{moralesaguilera2026ggufTPU,
+  author    = {Morales Aguilera, Frank},
+  title     = {gguf-tpu: Running GGUF Models on Google TPUs with JAX},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25105120},
+  url       = {https://zenodo.org/records/25105120}
+}
+```
