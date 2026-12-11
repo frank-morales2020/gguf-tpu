@@ -1,0 +1,125 @@
+# gguf-tpu
+
+Run GGUF (llama.cpp) models on Google TPUs with JAX. The same code also runs on GPU and CPU.
+
+## How it works
+
+TPUs can't run llama.cpp's quantized kernels (Q4_K, Q6_K, MXFP4, ...). So `gguf-tpu`:
+
+1. **Reads any GGUF file** and unpacks every llama.cpp quant type with `gguf-py`. Large tensors are processed in chunks on all CPU cores.
+2. **Re-encodes the weights for the TPU** in one of three formats:
+   - `bf16`: best quality
+   - `int8`: half the memory
+   - `int4`: a quarter of the memory, with group scales
+   - `auto` (the default) picks the best format that fits.
+3. **Runs a pure-JAX transformer that mirrors llama.cpp's compute graphs.** Each layer has its own configuration. Runs of identical layers are stacked and run with `lax.scan`, which keeps compile time low.
+4. **Splits models across all TPU chips** automatically, with tensor parallelism for attention/FFN and expert parallelism for MoE.
+5. **Builds the tokenizer from the vocab inside the GGUF file.** It matches llama.cpp on its official tokenizer test files, and PyTorch isn't needed.
+
+## Supported architectures (all verified against llama.cpp)
+
+| GGUF `general.architecture` | Models | Notable features |
+|---|---|---|
+| `llama` | Llama 1/2/3/3.1+, Mistral 7B, Mixtral (MoE) | RoPE frequency factors, MoE |
+| `qwen2`, `qwen3` | Qwen1.5/2/2.5, Qwen3 dense | QKV bias, Q/K norm |
+| `deepseek` | DeepSeek-MoE 16B | shared experts, dense first layers |
+| `deepseek2` | DeepSeek-V2/V3-style MLA, Kimi-VL (text) | Multi-head Latent Attention (both tensor layouts), YaRN, sigmoid routing, expert groups |
+| `gpt-oss` | gpt-oss-20b/120b | attention sinks, alternating sliding window, YaRN, `swiglu_oai`, expert biases |
+| `gemma4` | Gemma 4 E2B/E4B/26B-A4B/31B | per-layer embeddings, shared KV, mixed head sizes, dense + MoE branch, logit softcap |
+| `glm4` | GLM-4-0414 | fused gate/up, post-norms, partial RoPE |
+| `mistral3` | Mistral 3, Voxtral realtime (text decoder) | attention temperature, ada-norm |
+| `bailingmoe2` | Ling/Ring 2.0, Sarvam | fused QKV, grouped sigmoid routing, expert bias |
+
+**Not supported yet:**
+- **Recurrent hybrids:** `qwen35` (Gated-DeltaNet) and `granitehybrid` (Mamba-2).
+- **Custom architectures that llama.cpp doesn't have.**
+- **Vision/audio encoders:** only the text decoder of multimodal models runs.
+
+## Install (Colab TPU / Cloud TPU VM)
+
+```bash
+pip install git+https://github.com/frank-morales2020/gguf-tpu.git transformers
+```
+
+Colab TPU runtimes already ship JAX for TPU. Don't reinstall `jax[tpu]` there.
+
+## Use
+
+```bash
+python -m gguf_tpu model.gguf "Explain TPUs in one paragraph" --chat -n 200
+python -m gguf_tpu model.gguf "Hello" --dtype int4 --ctx 4096
+```
+
+```python
+from gguf_tpu import GGUFModel
+
+m = GGUFModel.from_file("model.gguf")                  # weight_dtype="auto"
+print(m.generate("The capital of France is", max_new_tokens=50, temperature=0.0))
+```
+
+## Memory guide (weights only; the KV cache comes on top)
+
+| Params | bf16 | int8 | int4 | One v5e chip (16 GB)? |
+|---|---|---|---|---|
+| 0.5–3B | 1–6 GB | 0.5–3 GB | 0.3–1.7 GB | ✅ bf16 |
+| 7–8B | ~16 GB | ~8 GB | ~4.5 GB | ✅ int8 |
+| 16–21B (MoE) | 32–42 GB | 16–21 GB | 9–12 GB | ✅ int4 |
+| 25–32B | 50–64 GB | 25–32 GB | 14–18 GB | ⚠️ int4 borderline; use v5e-4/8 |
+| 70B+ | 140 GB+ | 70 GB+ | 39 GB+ | ❌ needs a multi-chip slice |
+
+## Tests
+
+```bash
+python tests/test_against_reference.py   # NumPy reference (no llama.cpp needed)
+python tests/test_vs_llamacpp.py          # every architecture vs llama.cpp (pip install llama-cpp-python)
+```
+
+`test_vs_llamacpp.py` builds tiny random models of each architecture as real GGUF files, using llama.cpp's own tensor names, shapes and metadata. For each one it checks:
+- **Accuracy:** gguf-tpu matches llama.cpp to cosine 1.000000 in float32, with identical greedy decoding (KV cache and MoE decode path).
+- **Weight formats:** bf16 (2-device sharded), int8 and int4 all stay close to llama.cpp.
+
+All 57 checks pass. (`tests/data/vocab-llama-spm.gguf` is llama.cpp's MIT-licensed tokenizer test vocab.)
+
+### Real models, checked against llama.cpp (Colab TPU)
+
+```python
+import os
+from google.colab import userdata
+os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+
+%cd /content/drive/MyDrive/AST/gguf-tpu
+!pip install -q gguf transformers sentencepiece huggingface_hub llama-cpp-python
+%run tests/real_model_test.py             # all supported registry models that fit one chip
+# or pick models:  %run tests/real_model_test.py gpt-oss-20b-topo-governed-cbp-new-version2-gguf
+```
+
+Results on a single TPU v5e chip, version 0.1 (before int4 and the new architectures):
+
+| Model | Arch | Mode | Match with llama.cpp | Speed |
+|---|---|---|---|---|
+| qwen2.5-0.5b-topo-governed | qwen2 | bf16 | cos 0.9992 | 234 tok/s |
+| TOPO2026 Qwen2.5-0.5B 13tasks | qwen2 | bf16 | cos 0.9993 | 228 tok/s |
+| mistral-7b-text-to-sql (Q8_0) | llama | int8 | cos 1.0000 | 83 tok/s |
+| certified-scorpion (BF16) | qwen2 | int8 | cos 0.9992 | 77 tok/s |
+
+## Project layout
+
+```
+gguf_tpu/
+  meta.py       GGUF metadata reader
+  spec.py       per-architecture hparams -> ModelSpec / LayerCfg (mirrors llama.cpp)
+  quant.py      bf16 / int8 / int4 weight formats and matmuls
+  loader.py     chunked, parallel dequant + direct-to-device stacked layer weights
+  model.py      JAX transformer: attention variants, MLA, MoE, Gemma 4 extras
+  sharding.py   tensor/expert parallel layout across TPU chips
+  tokenizer.py  tokenizer from the GGUF vocab, aligned with llama.cpp
+  api.py        GGUFModel: from_file / generate / stream / logits
+tests/
+  test_vs_llamacpp.py, test_against_reference.py, real_model_test.py
+```
+
+## Next steps
+
+- **Recurrent hybrids:** `qwen35` (Gated-DeltaNet) and `granitehybrid` (Mamba-2) need a state-space layer engine.
+- **True 4-bit memory savings:** a Pallas kernel that keeps GGUF's 4-bit blocks packed in HBM.
+- **Throughput:** batched / continuous-batching generation and a paged KV cache.

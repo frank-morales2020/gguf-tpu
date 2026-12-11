@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.gguf
+!tests/data/*.gguf
+build/
+*.egg-info/
+.ipynb_checkpoints/
