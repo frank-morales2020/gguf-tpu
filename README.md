@@ -14,7 +14,7 @@ TPUs can't run llama.cpp's quantized kernels (Q4_K, Q6_K, MXFP4, ...). So `gguf-
    - `auto` (the default) picks the best format that fits.
 3. **Runs a pure-JAX transformer that mirrors llama.cpp's compute graphs.** Each layer has its own configuration. Runs of identical layers are stacked and run with `lax.scan`, which keeps compile time low.
 4. **Splits models across all TPU chips** automatically, with tensor parallelism for attention/FFN and expert parallelism for MoE.
-5. **Builds the tokenizer from the vocab inside the GGUF file.** It matches llama.cpp on its official tokenizer test files, and PyTorch isn't needed.
+5. **Builds the tokenizer from the vocab inside the GGUF file.** It matches llama.cpp on its official tokenizer test files, and PyTorch isn't needed. Gemma 4 vocabularies are built natively (no transformers at all), and user-defined tokens, such as the gene names added by CellGemma, are matched whole before BPE, as in llama.cpp.
 
 ## Supported architectures (all verified against llama.cpp)
 
@@ -29,9 +29,10 @@ TPUs can't run llama.cpp's quantized kernels (Q4_K, Q6_K, MXFP4, ...). So `gguf-
 | `glm4` | GLM-4-0414 | fused gate/up, post-norms, partial RoPE |
 | `mistral3` | Mistral 3, Voxtral realtime (text decoder) | attention temperature, ada-norm |
 | `bailingmoe2` | Ling/Ring 2.0, Sarvam | fused QKV, grouped sigmoid routing, expert bias |
+| `qwen35` | Qwen3.5 dense (0.8B-27B) | Gated DeltaNet recurrent layers, gated attention, interleaved M-RoPE, padding-safe recurrent state |
 
 **Not supported yet:**
-- **Recurrent hybrids:** `qwen35` (Gated-DeltaNet) and `granitehybrid` (Mamba-2).
+- **Other recurrent hybrids:** `granitehybrid` (Mamba-2), `qwen35moe`.
 - **Custom architectures that llama.cpp doesn't have.**
 - **Vision/audio encoders:** only the text decoder of multimodal models runs.
 
@@ -57,6 +58,29 @@ m = GGUFModel.from_file("model.gguf")                  # weight_dtype="auto"
 print(m.generate("The capital of France is", max_new_tokens=50, temperature=0.0))
 ```
 
+**LoRA adapters** (llama.cpp's GGUF adapter format, applied at run time exactly like llama.cpp, so the
+base weights stay loaded and adapters can be swapped):
+
+```python
+m = GGUFModel.from_file("base.gguf", lora="task_03-f32.gguf")
+m.set_lora("task_07-f32.gguf")      # swap adapter; set_lora(None) removes it
+```
+
+**Embeddings**: per-token final hidden states, the same values as llama.cpp with
+`embedding=True, pooling_type=LLAMA_POOLING_TYPE_NONE`:
+
+```python
+E = m.embeddings(m.encode("some text"))      # (n_tokens, n_embd), float32
+```
+
+**Hidden states of every layer**, in the Hugging Face `output_hidden_states` layout
+(`[0]` = input embeddings, `[i]` = output of layer i-1, `[-1]` = final normed states):
+
+```python
+H = m.hidden_states(m.encode("some text"))   # (n_layers + 1, n_tokens, n_embd), float32
+mid_mean = H[H.shape[0] // 2].mean(0)       # e.g. mean-pooled mid-layer features
+```
+
 ## Memory guide (weights only; the KV cache comes on top)
 
 | Params | bf16 | int8 | int4 | One v5e chip (16 GB)? |
@@ -72,13 +96,34 @@ print(m.generate("The capital of France is", max_new_tokens=50, temperature=0.0)
 ```bash
 python tests/test_against_reference.py   # NumPy reference (no llama.cpp needed)
 python tests/test_vs_llamacpp.py          # every architecture vs llama.cpp (pip install llama-cpp-python)
+python tests/test_lora_embed.py           # LoRA adapters + embeddings vs llama.cpp
+python tests/test_hidden_states.py        # per-layer hidden states vs llama.cpp's l_out tensors
+python tests/test_tokenizer_gemma4.py     # native Gemma 4 tokenizer + user-defined (gene) tokens vs llama.cpp
 ```
 
 `test_vs_llamacpp.py` builds tiny random models of each architecture as real GGUF files, using llama.cpp's own tensor names, shapes and metadata. For each one it checks:
 - **Accuracy:** gguf-tpu matches llama.cpp to cosine 1.000000 in float32, with identical greedy decoding (KV cache and MoE decode path).
 - **Weight formats:** bf16 (2-device sharded), int8 and int4 all stay close to llama.cpp.
 
-All 57 checks pass. (`tests/data/vocab-llama-spm.gguf` is llama.cpp's MIT-licensed tokenizer test vocab.)
+All 65 checks pass. (`tests/data/vocab-llama-spm.gguf` is llama.cpp's MIT-licensed tokenizer test vocab.)
+
+`test_lora_embed.py` checks LoRA adapters (every matmul, token_embd, output, mixed ranks) and
+per-token embeddings against llama.cpp on a `qwen35` and a `llama` model: cosine 1.000000 in float32,
+identical greedy decoding with the adapter, and `set_lora(None)` restores the base model.
+
+`test_hidden_states.py` captures every layer's output tensor (`l_out-i`) from llama.cpp's compute
+graph and compares it with `hidden_states()` on `gemma4`, `llama` and `qwen35` models: cosine
+1.000000 in float32 and ≥ 0.9995 in bf16 for every layer.
+
+`test_tokenizer_gemma4.py` uses llama.cpp's Gemma 4 tokenizer test vocab (taken from a local
+llama.cpp checkout or downloaded once): llama.cpp's own 46 test cases, 300 random texts against
+llama-cpp-python, and a CellGemma-style vocab with gene names appended as user-defined tokens
+(every gene is one token; 503/503 gene lists identical to llama.cpp).
+
+**Models whose added tokens live inside the main vocabulary** (CellGemma's gene names, for
+example) are written by llama.cpp's converter as ordinary tokens, so llama.cpp and gguf-tpu would
+split them. Mark them `USER_DEFINED` in the GGUF's `tokenizer.ggml.token_type` (a metadata-only
+edit) and both tokenize like the model's `tokenizer.json`.
 
 ### Real models, checked against llama.cpp (Colab TPU)
 
@@ -113,13 +158,14 @@ gguf_tpu/
   model.py      JAX transformer: attention variants, MLA, MoE, Gemma 4 extras
   sharding.py   tensor/expert parallel layout across TPU chips
   tokenizer.py  tokenizer from the GGUF vocab, aligned with llama.cpp
-  api.py        GGUFModel: from_file / generate / stream / logits
+  lora.py       llama.cpp LoRA adapters, applied at run time
+  api.py        GGUFModel: from_file / generate / stream / logits / embeddings / set_lora
 tests/
   test_vs_llamacpp.py, test_against_reference.py, real_model_test.py
 ```
 
 ## Next steps
 
-- **Recurrent hybrids:** `qwen35` (Gated-DeltaNet) and `granitehybrid` (Mamba-2) need a state-space layer engine.
+- **More recurrent hybrids:** `granitehybrid` (Mamba-2) and `qwen35moe`; a chunked parallel form of the Gated DeltaNet scan for faster prefill.
 - **True 4-bit memory savings:** a Pallas kernel that keeps GGUF's 4-bit blocks packed in HBM.
 - **Throughput:** batched / continuous-batching generation and a paged KV cache.

@@ -104,12 +104,14 @@ class GGUFModel:
     # ------------------------------------------------------------------ load
     @classmethod
     def from_file(cls, path: str, *, weight_dtype: str = "auto", max_seq_len: int = 2048,
-                  shard: bool = True, load_tokenizer: bool = True, verbose: bool = True):
+                  shard: bool = True, load_tokenizer: bool = True, verbose: bool = True,
+                  lora: str | None = None, lora_scale: float = 1.0):
         """Load a .gguf file onto all available accelerators.
 
         weight_dtype: "bf16" (default), "int8" (1/2 the memory), "int4" (1/4 the memory),
                       or "float32"; "auto" picks the best that fits in device memory.
         shard: split the model across every TPU chip (tensor / expert parallel).
+        lora: optional llama.cpp LoRA adapter (.gguf), applied at run time like llama.cpp.
         """
         mesh = make_mesh() if (shard and len(jax.devices()) > 1) else None
         if weight_dtype == "auto":
@@ -129,15 +131,32 @@ class GGUFModel:
         if verbose:
             print(f"[gguf_tpu] devices: {jax.devices()}  sharded: {mesh is not None}")
         cache_dtype = jnp.float32 if weight_dtype == "float32" else jnp.bfloat16
-        return cls(spec, segments, params, max_seq_len=max_seq_len, mesh=mesh, tokenizer=tok,
-                   cache_dtype=cache_dtype)
+        model = cls(spec, segments, params, max_seq_len=max_seq_len, mesh=mesh, tokenizer=tok,
+                    cache_dtype=cache_dtype)
+        if lora:
+            model.set_lora(lora, lora_scale)
+        return model
+
+    def set_lora(self, path: str | None, scale: float = 1.0):
+        """Apply a llama.cpp LoRA adapter (or None to remove it). The base weights stay
+        loaded; only the small adapter matrices change."""
+        from .lora import attach_lora
+        if not hasattr(self, "_base_params"):
+            self._base_params = self.params
+        if path is None:
+            self.params = self._base_params
+        else:
+            # adapters stay float32 (llama.cpp keeps them in their file type; they are small)
+            self.params = attach_lora(self._base_params, self.spec, self.segments, path, scale,
+                                      jnp.float32)
+        return self
 
     # --------------------------------------------------------------- helpers
     def new_cache(self, batch: int = 1):
         cache = init_cache(self.spec, self.segments, batch, self.max_seq_len, self.cache_dtype)
         if self.mesh is not None:
             for c, (a, _) in zip(cache["segments"], self.segments):
-                if c is not None:
+                if c is not None and "k" in c:
                     sh = cache_sharding(self.mesh, self.spec, a, c["k"].shape)
                     c["k"], c["v"] = jax.device_put(c["k"], sh), jax.device_put(c["v"], sh)
         return cache
@@ -148,6 +167,45 @@ class GGUFModel:
         out, _ = self._fwd(self.params, self.new_cache(1), jnp.asarray(ids),
                            jnp.zeros((1,), jnp.int32))
         return np.asarray(out[0])
+
+    def embeddings(self, token_ids: Sequence[int]) -> np.ndarray:
+        """Per-token final hidden states (T, n_embd), after output_norm - the same values
+        llama.cpp returns with embedding=True and pooling_type NONE."""
+        ids = list(_to_ids(token_ids))
+        n = len(ids)
+        if n == 0:
+            raise ValueError("empty input")
+        pad_to = min(_bucket(n), self.max_seq_len)
+        if n > pad_to:
+            raise ValueError(f"input ({n} tokens) exceeds max_seq_len ({self.max_seq_len})")
+        toks = np.zeros((1, pad_to), np.int32)
+        toks[0, :n] = ids                       # padded to a bucket: one compile per bucket
+        if not hasattr(self, "_hid"):
+            self._hid = jax.jit(partial(forward, spec=self.spec, segments=self.segments,
+                                        return_hidden=True), donate_argnums=(1,))
+        out, _ = self._hid(self.params, self.new_cache(1), jnp.asarray(toks),
+                           jnp.zeros((1,), jnp.int32), n_valid=jnp.array([n], jnp.int32))
+        return np.asarray(out[0, :n])
+
+    def hidden_states(self, token_ids: Sequence[int]) -> np.ndarray:
+        """All hidden states (n_layers+1, T, n_embd) float32 in the Hugging Face
+        `output_hidden_states` layout: [0] = input embeddings, [i] = output of layer i-1,
+        [n_layers] = output_norm(last layer) (equal to embeddings())."""
+        ids = list(_to_ids(token_ids))
+        n = len(ids)
+        if n == 0:
+            raise ValueError("empty input")
+        pad_to = min(_bucket(n), self.max_seq_len)
+        if n > pad_to:
+            raise ValueError(f"input ({n} tokens) exceeds max_seq_len ({self.max_seq_len})")
+        toks = np.zeros((1, pad_to), np.int32)
+        toks[0, :n] = ids
+        if not hasattr(self, "_hall"):
+            self._hall = jax.jit(partial(forward, spec=self.spec, segments=self.segments,
+                                         return_layers=True), donate_argnums=(1,))
+        out, _ = self._hall(self.params, self.new_cache(1), jnp.asarray(toks),
+                            jnp.zeros((1,), jnp.int32), n_valid=jnp.array([n], jnp.int32))
+        return np.asarray(out[:, 0, :n])
 
     def encode(self, text: str) -> list[int]:
         """Tokenize like llama.cpp: BOS follows the GGUF's own add_bos_token flag."""
@@ -184,7 +242,7 @@ class GGUFModel:
         toks = np.zeros((1, pad_to), np.int32)
         toks[0, :n] = ids
         logits, cache = self._fwd(self.params, self.new_cache(1), jnp.asarray(toks),
-                                  jnp.zeros((1,), jnp.int32))
+                                  jnp.zeros((1,), jnp.int32), n_valid=jnp.array([n], jnp.int32))
         key = jax.random.PRNGKey(seed)
         key, sub = jax.random.split(key)
         nxt = _sample(logits[:, n - 1], sub, None if greedy else jnp.float32(temperature),

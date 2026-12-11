@@ -32,7 +32,18 @@ def rope_cos_sin(rc: RopeCfg, positions, freqs=None):
     """ggml_rope_ext with YaRN (ggml-cpu/ops.cpp rope_yarn). positions (B, T)."""
     half = rc.n_rot // 2
     i = jnp.arange(half, dtype=jnp.float32)
-    theta_extrap = positions.astype(jnp.float32)[..., None] * (rc.base ** (-2.0 * i / rc.n_rot))
+    pos = positions.astype(jnp.float32)[..., None]
+    if rc.imrope:                 # ggml_mrope_cache_init, interleaved: sector -> t/h/w (pos p) or e (pos 0)
+        s0, s1, s2, s3 = rc.imrope
+        dims = s0 + s1 + s2 + s3
+        mult = []
+        for j in range(half):
+            sec = j % dims
+            use_p = ((sec % 3 == 1 and sec < 3 * s1) or (sec % 3 == 2 and sec < 3 * s2)
+                     or (sec % 3 == 0 and sec < 3 * s0))
+            mult.append(1.0 if use_p else 0.0)
+        pos = pos * jnp.asarray(mult, jnp.float32)
+    theta_extrap = pos * (rc.base ** (-2.0 * i / rc.n_rot))
     if freqs is not None:
         theta_extrap = theta_extrap / freqs.astype(jnp.float32)[:half]
     theta = rc.freq_scale * theta_extrap
@@ -237,13 +248,18 @@ def layer_forward(cfg: LayerCfg, spec: ModelSpec, p, x, kc, vc, start_pos, posit
         qkv = mm(h, p["attn_qkv"])
         if "attn_qkv.bias" in p:
             qkv = qkv + p["attn_qkv.bias"].astype(dt)
-        q, k, v = jnp.split(qkv, [H * Dk, H * Dk + KV * Dk], axis=-1)
+        qd = H * Dk * (2 if cfg.q_gate else 1)
+        q, k, v = jnp.split(qkv, [qd, qd + KV * Dk], axis=-1)
     else:
         q = mm(h, p["attn_q"])
         k = mm(h, p["attn_k"]) if "attn_k" in p else None
         v = mm(h, p["attn_v"]) if "attn_v" in p else None
     if "attn_q.bias" in p:
         q = q + p["attn_q.bias"].astype(dt)
+    o_gate = None
+    if cfg.q_gate:                                   # per head: [query (Dk) | gate (Dk)]
+        qg = q.reshape(B, T, H, 2 * Dk)
+        q, o_gate = qg[..., :Dk], qg[..., Dk:]
     q = q.reshape(B, T, H, Dk)
     if "attn_q_norm" in p:
         q = rms_norm(q, p["attn_q_norm"], eps)
@@ -277,6 +293,8 @@ def layer_forward(cfg: LayerCfg, spec: ModelSpec, p, x, kc, vc, start_pos, posit
         k_all, v_all = shared_kv
 
     o = attention(q, k_all, v_all, positions, cfg, p.get("attn_sinks"))
+    if o_gate is not None:
+        o = (o.astype(jnp.float32) * jax.nn.sigmoid(o_gate.astype(jnp.float32))).astype(dt)
     o = mm(o.reshape(B, T, H * Dv), p["attn_output"])
     if "attn_output.bias" in p:
         o = o + p["attn_output.bias"].astype(dt)
@@ -284,6 +302,72 @@ def layer_forward(cfg: LayerCfg, spec: ModelSpec, p, x, kc, vc, start_pos, posit
         o = rms_norm(o, p["post_attention_norm"], eps)
     x = x + o
     return _ffn_and_rest(cfg, spec, p, x, ple_in) + (kc, vc)
+
+
+def gdn_forward(cfg: LayerCfg, spec: ModelSpec, p, x, conv_st, ssm_st, valid):
+    """Gated DeltaNet linear-attention layer (llama.cpp qwen35.cpp build_layer_attn_linear
+    + ggml_ssm_conv + ggml_gated_delta_net), followed by the dense FFN.
+
+    conv_st (B, K-1, C) and ssm_st (B, Hv, Dk, Dv) are the recurrent caches, kept in float32.
+    valid (B, T) bool marks real tokens: padding never changes either state.
+    """
+    B, T, _ = x.shape
+    eps, dt, f32 = spec.eps, x.dtype, jnp.float32
+    Hk, Hv, Dk, Dv, K = cfg.gdn_hk, cfg.gdn_hv, cfg.gdn_dk, cfg.gdn_dv, cfg.gdn_conv
+    n_qkv = 2 * Hk * Dk + Hv * Dv
+
+    h = rms_norm(x, p["attn_norm"], eps)
+    if "attn_qkv_gate" in p:                          # fused [qkv | z]
+        qkvz = mm(h, p["attn_qkv_gate"])
+        qkv, z = qkvz[..., :n_qkv], qkvz[..., n_qkv:]
+    else:
+        qkv, z = mm(h, p["attn_qkv"]), mm(h, p["attn_gate"])
+    if "ssm_beta_alpha" in p:                         # fused [beta | alpha]
+        ba = mm(h, p["ssm_beta_alpha"]).astype(f32)
+        beta, alpha = ba[..., :Hv], ba[..., Hv:]
+    else:
+        beta, alpha = mm(h, p["ssm_beta"]).astype(f32), mm(h, p["ssm_alpha"]).astype(f32)
+    beta = jax.nn.sigmoid(beta)
+    # ssm_a holds -exp(A_log); gate <= 0, per-token decay = exp(gate)
+    gate = jax.nn.softplus(alpha + p["ssm_dt.bias"].astype(f32)) * p["ssm_a"].astype(f32)
+
+    # depthwise causal conv over [previous K-1 inputs ; this chunk]   (ggml_ssm_conv)
+    xcat = jnp.concatenate([conv_st.astype(f32), qkv.astype(f32)], axis=1)     # (B, K-1+T, C)
+    w = p["ssm_conv1d"].astype(f32)                                             # (C, K)
+    conv = sum(xcat[:, j:j + T, :] * w[:, j] for j in range(K))
+    conv = jax.nn.silu(conv)
+    if valid is None:
+        new_conv = xcat[:, T:T + K - 1]
+    else:                                   # keep the last K-1 *real* inputs
+        n = valid.sum(axis=1).astype(jnp.int32)
+        new_conv = jax.vmap(lambda xc, s: jax.lax.dynamic_slice_in_dim(xc, s, K - 1, 0))(xcat, n)
+
+    q = conv[..., :Hk * Dk].reshape(B, T, Hk, Dk)
+    k = conv[..., Hk * Dk:2 * Hk * Dk].reshape(B, T, Hk, Dk)
+    v = conv[..., 2 * Hk * Dk:].reshape(B, T, Hv, Dv)
+    q = q * jax.lax.rsqrt(jnp.sum(q * q, axis=-1, keepdims=True) + eps)        # build_gdn_l2_norm
+    k = k * jax.lax.rsqrt(jnp.sum(k * k, axis=-1, keepdims=True) + eps)
+    rep = jnp.arange(Hv) % Hk                       # value head h reads q/k head h % Hk
+    q, k = q[:, :, rep], k[:, :, rep]
+    scale = 1.0 / math.sqrt(Dv)
+    mask = jnp.ones((B, T), bool) if valid is None else valid
+
+    def step(S, xs):                                # S (B, Hv, Dk, Dv): S[i][j]
+        qt, kt, vt, gt, bt, mt = xs
+        Sd = S * jnp.exp(gt)[:, :, None, None]
+        pred = jnp.sum(Sd * kt[..., :, None], axis=-2)              # sum_i S[i][j] k[i]
+        delta = (vt - pred) * bt[..., None]
+        Sn = Sd + kt[..., :, None] * delta[..., None, :]
+        o = jnp.sum(Sn * qt[..., :, None], axis=-2) * scale
+        return jnp.where(mt[:, None, None, None], Sn, S), o
+
+    tm = lambda a: jnp.moveaxis(a, 1, 0)
+    S_out, o = jax.lax.scan(step, ssm_st.astype(f32),
+                            (tm(q), tm(k), tm(v), tm(gate), tm(beta), tm(mask)))
+    o = jnp.moveaxis(o, 0, 1)                                          # (B, T, Hv, Dv)
+    o = rms_norm(o, p["ssm_norm"], eps) * jax.nn.silu(z.astype(f32).reshape(B, T, Hv, Dv))
+    x = x + mm(o.reshape(B, T, Hv * Dv).astype(dt), p["ssm_out"])
+    return _ffn_and_rest(cfg, spec, p, x, None) + (new_conv, S_out)
 
 
 def mla_qkv(cfg: LayerCfg, p, h, cos, sin, eps):
@@ -359,8 +443,13 @@ def _ffn_and_rest(cfg: LayerCfg, spec: ModelSpec, p, x, ple_in):
 
 
 # ------------------------------------------------------------------- model
-def forward(params, cache, tokens, start_pos, spec: ModelSpec, segments):
+def forward(params, cache, tokens, start_pos, spec: ModelSpec, segments, n_valid=None,
+            return_hidden=False, return_layers=False):
     """tokens (B,T) int32, start_pos (B,) int32. Returns logits (B,T,V) f32, new cache.
+
+    n_valid (B,) int32: number of real tokens when the prompt is padded (recurrent
+    layers must not absorb padding). return_hidden: return the final normed hidden
+    states (llama.cpp's per-token embeddings) instead of logits.
 
     segments: tuple of (start, end) layer ranges; params["segments"][i] holds the
     stacked weights and cache["segments"][i] the KV cache (None for shared-KV).
@@ -368,9 +457,14 @@ def forward(params, cache, tokens, start_pos, spec: ModelSpec, segments):
     B, T = tokens.shape
     dt = cache["dtype_probe"].dtype
     x = take_rows(params["token_embd"], tokens, dt)
+    if "token_embd_lora" in params:                 # llama.cpp build_inp_embd: + scale * B A[ids]
+        tl = params["token_embd_lora"]
+        x = (x.astype(jnp.float32) + jnp.take(tl["a"], tokens, axis=0).astype(jnp.float32)
+             @ tl["b"].astype(jnp.float32)).astype(dt)
     if spec.embed_scale != 1.0:
         x = (x.astype(jnp.float32) * spec.embed_scale).astype(dt)
     positions = start_pos[:, None] + jnp.arange(T, dtype=jnp.int32)[None, :]
+    valid = None if n_valid is None else jnp.arange(T, dtype=jnp.int32)[None, :] < n_valid[:, None]
 
     ple = None
     if spec.ple_dim:
@@ -385,12 +479,16 @@ def forward(params, cache, tokens, start_pos, spec: ModelSpec, segments):
     # rope tables per distinct RopeCfg
     tabs = {}
     for cfg in spec.layers:
+        if cfg.kind == "gdn":
+            continue
         if cfg.rope not in tabs:
             fr = params.get("rope_freqs") if cfg.rope.use_freqs else None
             tabs[cfg.rope] = rope_cos_sin(cfg.rope, positions, fr)
 
     sources = {c.kv_source for c in spec.layers if c.kv_source >= 0}
     src_kv = {}
+    x_embd = x
+    layer_out = []
     new_segs = []
     for si, (a, b) in enumerate(segments):
         cfg = spec.layers[a]
@@ -398,6 +496,22 @@ def forward(params, cache, tokens, start_pos, spec: ModelSpec, segments):
         c_seg = cache["segments"][si]
         ple_seg = None if ple is None else jnp.moveaxis(ple[:, :, a:b], 2, 0)
         shared = src_kv[cfg.kv_source] if cfg.kv_source >= 0 else None
+
+        if cfg.kind == "gdn":
+            def gbody(x, xs, cfg=cfg):
+                p, cs, ss = xs
+                x, cs, ss = gdn_forward(cfg, spec, p, x, cs, ss, valid)
+                return x, (cs, ss)
+            if return_layers:
+                def gbody2(x, xs, gbody=gbody):
+                    x, c = gbody(x, xs)
+                    return x, (c, x)
+                x, ((cn, sn), hs) = jax.lax.scan(gbody2, x, (p_seg, c_seg["conv"], c_seg["ssm"]))
+                layer_out.append(hs)
+            else:
+                x, (cn, sn) = jax.lax.scan(gbody, x, (p_seg, c_seg["conv"], c_seg["ssm"]))
+            new_segs.append({"conv": cn, "ssm": sn})
+            continue
 
         def body(x, xs, cfg=cfg, shared=shared):
             p, kc, vc, pl = xs
@@ -407,17 +521,38 @@ def forward(params, cache, tokens, start_pos, spec: ModelSpec, segments):
 
         if c_seg is None:
             dummy = jnp.zeros((b - a,), jnp.int8)
-            x, _ = jax.lax.scan(lambda x, xs, body=body: (body(x, (xs[0], None, None, xs[1]))[0], None),
-                                x, (p_seg, ple_seg if ple_seg is not None else dummy))
+            def sbody(x, xs, body=body):
+                x = body(x, (xs[0], None, None, xs[1]))[0]
+                return x, (x if return_layers else None)
+            x, hs = jax.lax.scan(sbody, x, (p_seg, ple_seg if ple_seg is not None else dummy))
+            if return_layers:
+                layer_out.append(hs)
             new_segs.append(None)
         else:
-            x, (kn, vn) = jax.lax.scan(body, x, (p_seg, c_seg["k"], c_seg["v"], ple_seg))
+            if return_layers:
+                def body2(x, xs, body=body):
+                    x, kv = body(x, xs)
+                    return x, (kv, x)
+                x, ((kn, vn), hs) = jax.lax.scan(body2, x, (p_seg, c_seg["k"], c_seg["v"], ple_seg))
+                layer_out.append(hs)
+            else:
+                x, (kn, vn) = jax.lax.scan(body, x, (p_seg, c_seg["k"], c_seg["v"], ple_seg))
             new_segs.append({"k": kn, "v": vn})
             for li in range(a, b):
                 if li in sources:
                     src_kv[li] = (kn[li - a], vn[li - a])
 
     x = rms_norm(x, params["output_norm"], spec.eps)
+    new_cache = {"segments": new_segs, "dtype_probe": cache["dtype_probe"]}
+    if return_layers:
+        # Hugging Face output_hidden_states layout: [embeddings, after layer 0, ...,
+        # after layer L-2, output_norm(after layer L-1)] -> (L+1, B, T, n_embd) float32
+        hs = jnp.concatenate([h.astype(jnp.float32) for h in layer_out], axis=0)
+        hs = jnp.concatenate([x_embd.astype(jnp.float32)[None], hs[:-1],
+                              x.astype(jnp.float32)[None]], axis=0)
+        return hs, new_cache
+    if return_hidden:
+        return x.astype(jnp.float32), new_cache
     if "output" in params:
         logits = mm(x, params["output"]).astype(jnp.float32)
     else:
@@ -433,6 +568,10 @@ def init_cache(spec: ModelSpec, segments, batch, max_len, dtype=jnp.bfloat16):
         c = spec.layers[a]
         if c.kv_source >= 0:
             segs.append(None)
+        elif c.kind == "gdn":
+            n, C = b - a, 2 * c.gdn_hk * c.gdn_dk + c.gdn_hv * c.gdn_dv
+            segs.append({"conv": jnp.zeros((n, batch, c.gdn_conv - 1, C), jnp.float32),
+                         "ssm": jnp.zeros((n, batch, c.gdn_hv, c.gdn_dk, c.gdn_dv), jnp.float32)})
         else:
             n = b - a
             segs.append({"k": jnp.zeros((n, batch, max_len, c.n_kv, c.d_k), dtype),

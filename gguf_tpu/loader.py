@@ -23,7 +23,7 @@ from .meta import read_metadata
 from .quant import encode_matmul, encode_rows
 from .spec import ModelSpec, build_spec
 
-_BLK = re.compile(r"^blk\.(\d+)\.(.+?)\.(weight|bias|scale)$")
+_BLK = re.compile(r"^blk\.(\d+)\.(.+?)(?:\.(weight|bias|scale))?$")   # suffix optional (blk.N.ssm_a)
 NOT_MATMUL = ("attn_sinks", "layer_output_scale", "rope_freqs", "ssm_conv1d", "ssm_a", "ssm_d")   # 1-D norms never match
 NO_QUANT = ("ffn_gate_inp",)          # routers stay in high precision
 ROW_TABLES = ("token_embd", "per_layer_token_embd")
@@ -32,7 +32,7 @@ MIXED_INT4 = {"on": False}            # set per load: True for MoE models       
 
 
 def _key(name, suffix):
-    return name if suffix == "weight" else f"{name}.{suffix}"
+    return name if suffix in ("weight", None) else f"{name}.{suffix}"
 
 
 def _np_shape(t):
@@ -83,7 +83,7 @@ def encode_tensor(t, key, mode, act_dtype):
         for r0, blk in _iter_chunks(t):
             out[r0:r0 + len(blk)] = blk.astype(act_dtype)
         return out
-    matmul = is_weight and len(shape) >= 2 and not any(s in base for s in NOT_MATMUL)
+    matmul = is_weight and len(shape) >= 2 and base not in NOT_MATMUL   # exact: ssm_a != ssm_alpha
     if not matmul:
         return _full(t).astype(np.float32)
     quant = mode if (base not in NO_QUANT and int(np.prod(shape)) >= 65536) else \

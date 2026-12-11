@@ -27,6 +27,7 @@ class RopeCfg:
     beta_slow: float = 1.0
     n_ctx_orig: int = 4096
     use_freqs: bool = False       # divide frequencies by the global rope_freqs tensor
+    imrope: tuple = ()            # interleaved M-RoPE sections (Qwen3-VL / Qwen3.5); text uses [p, p, p, 0]
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,13 @@ class LayerCfg:
     attn_temp_scale: float = 0.0  # Mistral 3 / Llama 4 position-dependent query scaling
     attn_temp_floor: int = 0
     ple: bool = False             # Gemma 4 per-layer embeddings
+    kind: str = "attn"            # "attn" | "gdn" (Gated DeltaNet linear attention, Qwen3.5)
+    q_gate: bool = False          # Qwen3.5 attention: Q projection also yields a sigmoid output gate
+    gdn_hk: int = 0               # GDN key/query heads (ssm.group_count)
+    gdn_hv: int = 0               # GDN value heads (ssm.time_step_rank)
+    gdn_dk: int = 0               # GDN key head size (ssm.state_size)
+    gdn_dv: int = 0               # GDN value head size (ssm.inner_size / gdn_hv)
+    gdn_conv: int = 0             # causal conv kernel size (ssm.conv_kernel)
 
 
 @dataclass(frozen=True)
@@ -335,7 +343,40 @@ def build_gemma4(hp, meta, names):
                      ple_dim=ple_dim, **common)
 
 
+def build_qwen35(hp, meta, names):
+    """Qwen3.5 dense: Gated DeltaNet layers plus gated full-attention layers
+    (llama.cpp src/models/qwen35.cpp)."""
+    n, n_embd, heads, kvs, d_k, d_v, common = _base(hp, meta, names)
+    n_rot = int(hp.get("rope.dimension_count", d_k))
+    sections = hp.get("rope.dimension_sections") or []
+    sections = tuple(int(x) for x in (list(sections) + [0, 0, 0, 0])[:4])
+    rope = replace(_rope_globals(hp, n_rot, "neox"), imrope=sections if any(sections) else ())
+    recr = hp.get("attention.recurrent_layers")
+    if isinstance(recr, list) and recr:
+        is_recr = [bool(x) for x in recr[:n]]
+    else:
+        interval = int(hp.get("full_attention_interval", 4) or 4)
+        is_recr = [(i + 1) % interval != 0 for i in range(n)]
+    hv = int(hp.get("ssm.time_step_rank"))
+    gdn = dict(gdn_hk=int(hp.get("ssm.group_count")), gdn_hv=hv,
+               gdn_dk=int(hp.get("ssm.state_size")),
+               gdn_dv=int(hp.get("ssm.inner_size")) // hv,
+               gdn_conv=int(hp.get("ssm.conv_kernel")))
+    layers = []
+    for i in range(n):
+        if is_recr[i]:
+            layers.append(LayerCfg(n_head=heads[i], n_kv=kvs[i], d_k=d_k, d_v=d_v,
+                                   rope=RopeCfg(n_rot=0, kind="none"), attn_scale=1.0,
+                                   ffn_norm_key="post_attention_norm", kind="gdn", **gdn))
+        else:
+            layers.append(LayerCfg(n_head=heads[i], n_kv=kvs[i], d_k=d_k, d_v=d_v, rope=rope,
+                                   attn_scale=_attn_scale(hp, d_k),
+                                   ffn_norm_key="post_attention_norm", q_gate=True))
+    return ModelSpec(layers=tuple(layers), **common)
+
+
 BUILDERS = {
+    "qwen35":  build_qwen35,
     "llama":   lambda hp, m, n: build_llama_like(hp, m, n, "norm"),
     "qwen2":   lambda hp, m, n: build_llama_like(hp, m, n, "neox"),
     "qwen3":   lambda hp, m, n: build_llama_like(hp, m, n, "neox"),

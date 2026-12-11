@@ -67,14 +67,23 @@ def dequant(w, dtype):
     return q.astype(dtype) * s.astype(dtype)[..., None, :]
 
 
-def mm(x, w):
-    """x [..., in] @ w [in, out] with f32 accumulation."""
+def _mm32(x, w):
+    if isinstance(w, dict) and "base" in w:                      # runtime LoRA (llama.cpp build_lora_mm)
+        y = _mm32(x, w["base"])
+        xa = jnp.einsum("...i,ir->...r", x.astype(jnp.float32), w["lora_a"].astype(jnp.float32),
+                        preferred_element_type=jnp.float32)
+        return y + jnp.einsum("...r,ro->...o", xa, w["lora_b"].astype(jnp.float32),
+                              preferred_element_type=jnp.float32)
     if isinstance(w, dict) and w["s"].ndim == 1:                 # int8: scale after the dot
         y = jnp.einsum("...i,io->...o", x, w["q"].astype(x.dtype),
                        preferred_element_type=jnp.float32)
-        return (y * w["s"]).astype(x.dtype)
-    return jnp.einsum("...i,io->...o", x, dequant(w, x.dtype),
-                      preferred_element_type=jnp.float32).astype(x.dtype)
+        return y * w["s"]
+    return jnp.einsum("...i,io->...o", x, dequant(w, x.dtype), preferred_element_type=jnp.float32)
+
+
+def mm(x, w):
+    """x [..., in] @ w [in, out] with f32 accumulation. `w` may carry a LoRA (base + B A)."""
+    return _mm32(x, w).astype(x.dtype)
 
 
 def take_rows(table, ids, dtype):

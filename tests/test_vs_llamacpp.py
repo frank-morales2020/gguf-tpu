@@ -342,7 +342,49 @@ def zoo_deepseek2(lite=False, split=True):
     return b
 
 
+def zoo_qwen35(fused=False):
+    """Qwen3.5: Gated DeltaNet layers + gated full attention (IMROPE, partial rotary)."""
+    b = Builder("qwen35"); L, H, KV, hd = 4, 4, 2, 16
+    Hk, Hv, Dk, K = 2, 4, 16, 4                       # GDN: key heads, value heads, head size, conv
+    Dv = Dk
+    common(b, L, n_head=H, n_kv=KV)
+    b.k("attention.key_length", hd); b.k("attention.value_length", hd)
+    b.k("rope.dimension_count", 8)                    # partial rotary (8 of 16 dims)
+    b.k("rope.dimension_sections", [1, 1, 1, 1])      # sector 3 -> 'e' section (position 0)
+    b.k("full_attention_interval", 2)                 # gdn, attn, gdn, attn
+    b.k("ssm.conv_kernel", K); b.k("ssm.state_size", Dk); b.k("ssm.group_count", Hk)
+    b.k("ssm.time_step_rank", Hv); b.k("ssm.inner_size", Hv * Dv)
+    b.w("output.weight", V, D)
+    C = 2 * Hk * Dk + Hv * Dv
+    for i in range(L):
+        b.w(f"blk.{i}.attn_norm.weight", D, kind="norm")
+        if (i + 1) % 2 != 0:                          # Gated DeltaNet layer
+            if fused:
+                b.w(f"blk.{i}.attn_qkv_gate.weight", C + Hv * Dv, D)
+                b.w(f"blk.{i}.ssm_beta_alpha.weight", 2 * Hv, D)
+            else:
+                b.w(f"blk.{i}.attn_qkv.weight", C, D)
+                b.w(f"blk.{i}.attn_gate.weight", Hv * Dv, D)
+                b.w(f"blk.{i}.ssm_beta.weight", Hv, D)
+                b.w(f"blk.{i}.ssm_alpha.weight", Hv, D)
+            b.w(f"blk.{i}.ssm_conv1d.weight", C, K)
+            b.w(f"blk.{i}.ssm_dt.bias", Hv, kind="bias")
+            b.tensors[f"blk.{i}.ssm_a"] = (-np.exp(0.5 * b.rng.standard_normal(Hv))).astype(np.float32)
+            b.w(f"blk.{i}.ssm_norm.weight", Dv, kind="norm")
+            b.w(f"blk.{i}.ssm_out.weight", D, Hv * Dv)
+        else:                                         # gated attention layer
+            b.w(f"blk.{i}.attn_q.weight", 2 * H * hd, D)
+            b.w(f"blk.{i}.attn_k.weight", KV * hd, D)
+            b.w(f"blk.{i}.attn_v.weight", KV * hd, D)
+            b.w(f"blk.{i}.attn_output.weight", D, H * hd)
+            b.w(f"blk.{i}.attn_q_norm.weight", hd, kind="norm")
+            b.w(f"blk.{i}.attn_k_norm.weight", hd, kind="norm")
+        dense(b, i, 128, norm="post_attention_norm")
+    return b
+
+
 ZOO = {
+    "qwen35": zoo_qwen35, "qwen35-fused": lambda: zoo_qwen35(fused=True),
     "llama": zoo_llama, "mixtral": zoo_mixtral, "qwen2": zoo_qwen2, "qwen3": zoo_qwen3,
     "deepseek": zoo_deepseek, "gpt-oss": zoo_gpt_oss,
     "gemma4": zoo_gemma4, "gemma4-moe": lambda: zoo_gemma4(moe=True),
