@@ -25,7 +25,7 @@ TPUs can't run llama.cpp's quantized kernels (Q4_K, Q6_K, MXFP4, ...). So `gguf-
 | `deepseek` | DeepSeek-MoE 16B | shared experts, dense first layers |
 | `deepseek2` | DeepSeek-V2/V3-style MLA, Kimi-VL (text) | Multi-head Latent Attention (both tensor layouts), YaRN, sigmoid routing, expert groups |
 | `gpt-oss` | gpt-oss-20b/120b | attention sinks, alternating sliding window, YaRN, `swiglu_oai`, expert biases |
-| `gemma4` | Gemma 4 E2B/E4B/26B-A4B/31B | per-layer embeddings, shared KV, mixed head sizes, dense + MoE branch, logit softcap |
+| `gemma4` | Gemma 4 E2B/E4B/26B-A4B/31B, CellGemma E4B (gene vocabulary, see below) | per-layer embeddings, shared KV, mixed head sizes, dense + MoE branch, logit softcap |
 | `glm4` | GLM-4-0414 | fused gate/up, post-norms, partial RoPE |
 | `mistral3` | Mistral 3, Voxtral realtime (text decoder) | attention temperature, ada-norm |
 | `bailingmoe2` | Ling/Ring 2.0, Sarvam | fused QKV, grouped sigmoid routing, expert bias |
@@ -146,6 +146,67 @@ Results on a single TPU v5e chip, version 0.1 (before int4 and the new architect
 | TOPO2026 Qwen2.5-0.5B 13tasks | qwen2 | bf16 | cos 0.9993 | 228 tok/s |
 | mistral-7b-text-to-sql (Q8_0) | llama | int8 | cos 1.0000 | 83 tok/s |
 | certified-scorpion (BF16) | qwen2 | int8 | cos 0.9992 | 77 tok/s |
+
+### CellGemma on the TPU (`google/cellgemma-e4b`)
+
+CellGemma is Gemma 4 E4B with about 20,000 gene names added to its vocabulary (20,256 added tokens; 282,240 in all). Its
+architecture is plain `gemma4`, so gguf-tpu runs it. Two things in the conversion need fixing:
+
+1. **Converting to GGUF.** llama.cpp's `convert_hf_to_gguf.py` stops on CellGemma's
+   `tokenizer_config.json`: it was saved with transformers 5.x, which stores `extra_special_tokens`
+   as a list, and the older transformers that the converter installs expects a dict. Remove that
+   key in a copy of the model folder (the tokens are also in `tokenizer.json`), then convert:
+
+   ```python
+   import os, json, shutil, subprocess
+   from huggingface_hub import snapshot_download
+   src, fix = snapshot_download("google/cellgemma-e4b"), "/content/cellgemma-src"
+   shutil.rmtree(fix, ignore_errors=True); os.makedirs(fix)
+   for f in os.listdir(src):
+       if f != "tokenizer_config.json":
+           os.symlink(os.path.realpath(os.path.join(src, f)), os.path.join(fix, f))
+   tc = json.load(open(os.path.join(src, "tokenizer_config.json"))); tc.pop("extra_special_tokens", None)
+   json.dump(tc, open(os.path.join(fix, "tokenizer_config.json"), "w"))
+   subprocess.run(["python", "llama.cpp/convert_hf_to_gguf.py", fix, "--outtype", "bf16",
+                   "--outfile", "cellgemma-e4b-bf16.gguf"], check=True)
+   ```
+
+2. **Gene tokens.** In `tokenizer.json` the gene names are added tokens (matched whole), but they
+   also sit in the main vocabulary, so the converter writes them as ordinary tokens and both
+   llama.cpp and gguf-tpu would split `XBP1` into `X`, `BP`, `1`. Mark them `USER_DEFINED`; this
+   edits only the token-type metadata, in place:
+
+   ```python
+   import json, gguf
+   tj = json.load(open(f"{src}/tokenizer.json"))
+   rd = gguf.GGUFReader("cellgemma-e4b-bf16.gguf", "r+")
+   tt = rd.fields["tokenizer.ggml.token_type"]
+   for t in tj["added_tokens"]:
+       cell = tt.parts[tt.data[t["id"]]]
+       if not t["special"] and cell[0] == gguf.TokenType.NORMAL:
+           cell[0] = gguf.TokenType.USER_DEFINED
+   rd.data.flush()
+   ```
+
+Then use it like any other model. `hidden_states()` gives every layer for feature extraction:
+
+```python
+from gguf_tpu import GGUFModel
+m = GGUFModel.from_file("cellgemma-e4b-bf16.gguf")          # int8 on one v5e chip (16 GB)
+ids = m.encode("+XBP1 -HSPA5 +ATF4 -DDIT3")                 # each gene is one token
+H = m.hidden_states(ids)                                   # (43, n_tokens, 2560)
+features = [H[-1][-1], H[-1].mean(0), H[21].mean(0), H[31].mean(0)]
+```
+
+Checked on a TPU v5e chip (int8 weights) against llama.cpp 0.3.38 on the CPU, 21-token input:
+
+| Check | Result |
+|---|---|
+| gguf-tpu and llama.cpp tokenization vs `tokenizer.json` | identical (503/503 test texts for llama.cpp) |
+| Layers 1–41 vs llama.cpp's `l_out` tensors | cos ≥ 0.99905 |
+| Final normed hidden states | cos 0.9914 |
+| Last-token / mean features (final, layer 21, layer 31) | cos ≥ 0.9984 |
+| Speed | 17 ms per input |
 
 ## Project layout
 
