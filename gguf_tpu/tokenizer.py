@@ -54,6 +54,24 @@ def _torch_free(path: str):
     return PreTrainedTokenizerFast(tokenizer_object=backend, **tok_cfg, **extra)
 
 
+# Split patterns for pre-tokenizer styles llama.cpp knows but the HF GGUF converter does not.
+# Kimi-K2: from Kimi's tokenization_kimi.py, as documented in llama.cpp's unicode.cpp.
+EXTRA_SPLITS = {
+    "kimi-k2": (
+        r"[\p{Han}]+"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    ),
+    # DeepSeek: several splits applied in sequence (copied from llama.cpp llama-vocab.cpp)
+    "deepseek-llm": ['[\r\n]', '\\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+', '\\s?[!-/:-~！-／：-～‘-‟\u3000-。]+', '\\s+$', '[一-龥ࠀ-一가-\ud7ff]+', '\\p{N}+'],
+    "deepseek-coder": ['[\r\n]', '\\s?\\p{L}+', '\\s?\\p{P}+', '[一-龥ࠀ-一가-\ud7ff]+', '\\p{N}'],
+}
+# llama.cpp uses a whole word from the vocab before applying merges for these styles
+IGNORE_MERGES = {"llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1", "midm-2.0",
+                 "jina-v5-nano", "lfm2", "glm4", "glm5"}
+
+
 def _match_llama_cpp(tok, gguf_path: str):
     """Align edge-case behaviour with llama.cpp's tokenizer.
 
@@ -63,6 +81,21 @@ def _match_llama_cpp(tok, gguf_path: str):
     space (" Hello" -> llama.cpp: ['▁', '▁Hello'], HF: ['▁Hello']).
     """
     meta = _read_metadata(gguf_path)
+    pre = meta.get("tokenizer.ggml.pre")
+    if meta.get("tokenizer.ggml.model") == "gpt2":
+        if pre in IGNORE_MERGES:
+            try:
+                tok.backend_tokenizer.model.ignore_merges = True
+            except Exception:
+                pass
+        if pre in EXTRA_SPLITS:
+            from tokenizers import Regex, pre_tokenizers
+            pats = EXTRA_SPLITS[pre]
+            pats = [pats] if isinstance(pats, str) else pats
+            tok.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+                [pre_tokenizers.Split(Regex(x), behavior="isolated") for x in pats]
+                + [pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
+        return tok
     if meta.get("tokenizer.ggml.model") != "llama":
         return tok
     # The Metaspace pre-tokenizer never prepends when text already starts with '▁',
