@@ -11,7 +11,8 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
-  { name = "Frank Morales Aguilera", email = "frank.morales@sovereign-machine-lab.ai" }
+  { name = "Frank Morales Aguilera" },
+  { email = "frank.morales@sovereign-machine-lab.ai" },
 ]
 keywords = ["gguf", "tpu", "jax", "llama.cpp", "llm", "quantization", "lora"]
 classifiers = [
@@ -21,7 +22,7 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-  "gguf>=0.10",        # set to the version you tested with: pip show gguf
+  "gguf>=0.10",
   "jax>=0.6",
   "ml_dtypes",
   "numpy",
