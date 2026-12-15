@@ -1,21 +1,23 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "gguf-tpu"
 version = "0.3.2"
-description = "Run GGUF (llama.cpp) models on Google TPUs with JAX"
+description = "Run GGUF models on Google TPUs with JAX"
 readme = "README.md"
-requires-python = ">=3.10"
-dependencies = ["jax>=0.4.30", "gguf>=0.10.0", "numpy", "ml_dtypes"]
+license = { text = "MIT" }
+authors = [
+  { name = "Frank Morales Aguilera", email = "frank.morales@sovereign-machine-lab.ai" }
+]
+dependencies = [
+  "gguf",
+  "jax",
+  "ml_dtypes",
+  "numpy"
+]
 
-[project.optional-dependencies]
-tokenizer = ["transformers>=4.45", "sentencepiece"]
-tpu = ["jax[tpu]"]
-
-[project.scripts]
-gguf-tpu = "gguf_tpu.__main__:main"
-
-[tool.setuptools]
-packages = ["gguf_tpu"]
+[project.urls]
+Homepage = "https://github.com/frank-morales2020/gguf-tpu"
+Repository = "https://github.com/frank-morales2020/gguf-tpu"
